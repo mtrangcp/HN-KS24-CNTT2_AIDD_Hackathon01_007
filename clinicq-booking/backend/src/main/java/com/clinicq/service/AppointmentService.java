@@ -14,7 +14,9 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -233,6 +235,64 @@ public class AppointmentService {
     }
     return historyRepository.findByAppointmentIdOrderById(id);
   }
+
+  @Transactional
+  public Appointment complete(Long id, int serviceFee, String discountCode) {
+    Appointment appointment = lockAppointment(id, AppointmentStatus.CHECKED_IN);
+    long base = (long) appointment.getConsultationFee() + serviceFee;
+    boolean hasDiscount = discountCode != null && !discountCode.isEmpty();
+    if (hasDiscount && !discountCode.equals("HEALTH10")) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid discount code");
+    }
+    int discount = hasDiscount ? Math.min(50_000, roundPercentToThousand(base, 10)) : 0;
+    int total = currencyAmount(base + appointment.getRescheduleFee() - discount);
+    appointment.setServiceFee(serviceFee);
+    appointment.setDiscountCode(hasDiscount ? discountCode : null);
+    appointment.setDiscountAmount(discount);
+    appointment.setTotalAmount(total);
+    appointment.setCompletedDate(getToday());
+    appointment.setStatus(AppointmentStatus.COMPLETED);
+    return appointment;
+  }
+
+  @Transactional(readOnly = true)
+  public DoctorReport doctorReport(String rawFrom, String rawTo) {
+    LocalDate from = parseStrictDate(rawFrom, "from");
+    LocalDate to = parseStrictDate(rawTo, "to");
+    if (from.isAfter(to)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "from must not be after to");
+    }
+
+    Map<Long, DoctorTotals> totals = new HashMap<>();
+    List<AppointmentStatus> reportStatuses = List.of(AppointmentStatus.COMPLETED, AppointmentStatus.CANCELLED);
+    for (Appointment appointment : appointmentRepository.findByAppointmentDateBetweenAndStatusIn(from, to, reportStatuses)) {
+      DoctorTotals total = totals.computeIfAbsent(appointment.getDoctor().getId(), id -> new DoctorTotals());
+      if (appointment.getStatus() == AppointmentStatus.COMPLETED) {
+        total.completed++;
+        total.revenue += appointment.getTotalAmount();
+      } else {
+        total.cancelled++;
+      }
+    }
+    List<DoctorReportRow> rows = listDoctors().stream()
+        .map(doctor -> {
+          DoctorTotals total = totals.getOrDefault(doctor.getId(), new DoctorTotals());
+          return new DoctorReportRow(doctor.getId(), doctor.getName(), doctor.getSpecialty(),
+              total.completed, total.cancelled, total.revenue);
+        })
+        .toList();
+    return new DoctorReport(from, to, rows);
+  }
+
+  private static class DoctorTotals {
+    private long completed;
+    private long cancelled;
+    private long revenue;
+  }
+
+  public record DoctorReport(LocalDate from, LocalDate to, List<DoctorReportRow> doctors) {}
+  public record DoctorReportRow(Long doctorId, String doctorName, Specialty specialty,
+      long completedCount, long cancelledCount, long revenue) {}
 
   private static int roundPercentToThousand(long base, int percent) {
     return currencyAmount((base * percent + 50_000) / 100_000 * 1_000);
