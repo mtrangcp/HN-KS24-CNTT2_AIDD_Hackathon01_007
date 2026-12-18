@@ -6,16 +6,20 @@ import com.clinicq.model.Appointment;
 import com.clinicq.model.AppointmentStatus;
 import com.clinicq.model.Doctor;
 import com.clinicq.model.Specialty;
+import com.clinicq.model.RescheduleHistory;
 import com.clinicq.repository.AppointmentRepository;
 import com.clinicq.repository.DoctorRepository;
+import com.clinicq.repository.RescheduleHistoryRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -30,14 +34,17 @@ public class AppointmentService {
 
   private final AppointmentRepository appointmentRepository;
   private final DoctorRepository doctorRepository;
+  private final RescheduleHistoryRepository historyRepository;
   private final String configuredToday;
 
   public AppointmentService(
       AppointmentRepository appointmentRepository,
       DoctorRepository doctorRepository,
+      RescheduleHistoryRepository historyRepository,
       @Value("${clinicq.today:2026-12-23}") String configuredToday) {
     this.appointmentRepository = appointmentRepository;
     this.doctorRepository = doctorRepository;
+    this.historyRepository = historyRepository;
     this.configuredToday = configuredToday;
   }
 
@@ -152,6 +159,7 @@ public class AppointmentService {
         .isEmpty();
   }
 
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public Appointment createAppointment(CreateAppointmentRequest request) {
     if (request == null || request.getPatientName() == null || request.getPatientName().isBlank()) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "patientName is required");
@@ -159,7 +167,7 @@ public class AppointmentService {
     if (request.getDoctorId() == null) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "doctorId is required");
     }
-    Doctor doctor = doctorRepository.findById(request.getDoctorId())
+    Doctor doctor = doctorRepository.findForUpdate(request.getDoctorId())
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Doctor not found"));
     LocalDate appointmentDate = parseStrictDate(request.getAppointmentDate(), "appointmentDate");
     LocalTime startTime = parseSlotTime(request.getStartTime(), "startTime");
@@ -179,4 +187,63 @@ public class AppointmentService {
     appointment.setStatus(AppointmentStatus.BOOKED);
     return appointmentRepository.save(appointment);
   }
+  @Transactional(isolation = Isolation.READ_COMMITTED)
+  public RescheduleResult reschedule(Long id, String rawDate, String rawTime) {
+    Appointment appointment = lockAppointment(id, AppointmentStatus.BOOKED);
+    LocalDate today = getToday();
+    LocalDate oldDate = appointment.getAppointmentDate();
+    LocalTime oldTime = appointment.getStartTime();
+    if (oldDate.isBefore(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "The appointment date has passed");
+    }
+    LocalDate date = parseStrictDate(rawDate, "newDate");
+    LocalTime time = parseSlotTime(rawTime, "newStartTime");
+    if (!date.isAfter(today) || date.isAfter(today.plusDays(14))) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "newDate must be between tomorrow and 14 days from today");
+    }
+    if (date.equals(oldDate) && time.equals(oldTime)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "The appointment already has this date and time");
+    }
+    if (appointment.getRescheduleCount() >= 2) {
+      throw new ApiException(HttpStatus.CONFLICT, "Maximum of two reschedules reached");
+    }
+
+    Long doctorId = appointment.getDoctor().getId();
+    // Use the same doctor-row lock as create before checking the destination slot.
+    doctorRepository.findForUpdate(doctorId).orElseThrow();
+    if (hasConflict(doctorId, date, time)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Doctor already has an appointment in this slot");
+    }
+
+    long noticeDays = ChronoUnit.DAYS.between(today, oldDate);
+    int percent = noticeDays == 0 ? 30 : noticeDays <= 2 ? 15 : 0;
+    int fee = roundPercentToThousand(appointment.getConsultationFee(), percent);
+    historyRepository.save(new RescheduleHistory(appointment, oldDate, oldTime, date, time, fee, today));
+    appointment.setAppointmentDate(date);
+    appointment.setStartTime(time);
+    appointment.setRescheduleCount(appointment.getRescheduleCount() + 1);
+    appointment.setRescheduleFee(currencyAmount((long) appointment.getRescheduleFee() + fee));
+    return new RescheduleResult(appointment, fee, historyRepository.findByAppointmentIdOrderById(id));
+  }
+
+  @Transactional(readOnly = true)
+  public List<RescheduleHistory> history(Long id) {
+    if (!appointmentRepository.existsById(id)) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Appointment not found");
+    }
+    return historyRepository.findByAppointmentIdOrderById(id);
+  }
+
+  private static int roundPercentToThousand(long base, int percent) {
+    return currencyAmount((base * percent + 50_000) / 100_000 * 1_000);
+  }
+
+  private static int currencyAmount(long amount) {
+    if (amount < 0 || amount > Integer.MAX_VALUE) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Amount exceeds the supported VND range");
+    }
+    return (int) amount;
+  }
+
+  public record RescheduleResult(Appointment appointment, int fee, List<RescheduleHistory> history) {}
 }
