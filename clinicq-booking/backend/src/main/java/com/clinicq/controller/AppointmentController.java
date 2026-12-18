@@ -21,9 +21,18 @@ public class AppointmentController {
   @GetMapping
   public Map<String, List<Appointment>> listAppointments(
       @RequestParam(required = false) String status,
-      @RequestParam(required = false) String patient) {
-    return Map.of("appointments", appointmentService.listAppointments(status, patient));
+      @RequestParam(required = false) String patient,
+      @RequestParam(required = false) String specialty) {
+    return Map.of("appointments", appointmentService.listAppointments(status, patient, specialty));
   }
+
+  @PostMapping("/{id}/check-in")
+  public Map<String, Appointment> checkIn(@PathVariable Long id,
+      @RequestBody(required = false) CheckInRequest request) {
+    return Map.of("appointment", appointmentService.checkIn(id, request == null ? null : request.arrivalTime()));
+  }
+
+  public record CheckInRequest(String arrivalTime) {}
 
   @PostMapping
   public ResponseEntity<Map<String, Appointment>> createAppointment(@RequestBody CreateAppointmentRequest request) {
